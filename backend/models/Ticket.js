@@ -1,11 +1,19 @@
 const mongoose = require('mongoose');
 
-// SLA targets in minutes
-const SLA_MINUTES = {
-  urgent: 60,       // 1 hour
-  high: 240,        // 4 hours
-  medium: 1440,     // 24 hours
-  low: 4320,        // 72 hours
+// How long each priority level gets before SLA is considered breached
+const SLA_TARGETS = {
+  urgent: 60,     // 1 hour
+  high:   240,    // 4 hours
+  medium: 1440,   // 24 hours
+  low:    4320,   // 72 hours
+};
+
+// Which status can move to which next status
+const ALLOWED_TRANSITIONS = {
+  open:        ['in_progress'],
+  in_progress: ['open', 'resolved'],
+  resolved:    ['in_progress', 'closed'],
+  closed:      ['resolved'],
 };
 
 const ticketSchema = new mongoose.Schema(
@@ -16,12 +24,14 @@ const ticketSchema = new mongoose.Schema(
       trim: true,
       minlength: [3, 'Subject must be at least 3 characters'],
     },
+
     description: {
       type: String,
       required: [true, 'Description is required'],
       trim: true,
       minlength: [10, 'Description must be at least 10 characters'],
     },
+
     customerEmail: {
       type: String,
       required: [true, 'Customer email is required'],
@@ -29,85 +39,95 @@ const ticketSchema = new mongoose.Schema(
       lowercase: true,
       match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email address'],
     },
+
     priority: {
       type: String,
+      required: [true, 'Priority is required'],
       enum: {
         values: ['low', 'medium', 'high', 'urgent'],
         message: 'Priority must be one of: low, medium, high, urgent',
       },
-      required: [true, 'Priority is required'],
     },
+
     status: {
       type: String,
+      default: 'open',
       enum: {
         values: ['open', 'in_progress', 'resolved', 'closed'],
         message: 'Status must be one of: open, in_progress, resolved, closed',
       },
-      default: 'open',
     },
+
     createdAt: {
       type: Date,
       default: Date.now,
     },
+
+    // Only filled in when the ticket reaches "resolved" status
     resolvedAt: {
       type: Date,
       default: null,
     },
   },
   {
-    // Disable the default timestamps since we manage createdAt manually
-    timestamps: false,
-    toJSON: { virtuals: true },
+    timestamps: false,       // we manage createdAt ourselves
+    toJSON:   { virtuals: true },
     toObject: { virtuals: true },
   }
 );
 
-// Virtual: ageMinutes
-// Stops growing once resolved (uses resolvedAt as end time)
+
+// --- Virtual: ageMinutes ---
+// How many minutes has this ticket been open?
+// For resolved/closed tickets, we freeze the clock at resolvedAt
+// so the age doesn't keep growing after the ticket is done.
 ticketSchema.virtual('ageMinutes').get(function () {
-  const endTime =
-    this.status === 'resolved' || this.status === 'closed'
-      ? this.resolvedAt || new Date()
-      : new Date();
-  const diffMs = endTime - this.createdAt;
-  return Math.floor(diffMs / 60000);
+  const isFinished = this.status === 'resolved' || this.status === 'closed';
+  const endTime   = isFinished ? (this.resolvedAt ?? new Date()) : new Date();
+
+  return Math.floor((endTime - this.createdAt) / 60_000);
 });
 
-// Virtual: slaBreached
+
+// --- Virtual: slaBreached ---
+// Has this ticket blown past its response time target?
+//
+// • For resolved/closed tickets → did it take longer than the target to resolve?
+// • For open/in_progress tickets → has it been sitting longer than the target already?
 ticketSchema.virtual('slaBreached').get(function () {
-  const target = SLA_MINUTES[this.priority];
+  const target = SLA_TARGETS[this.priority];
   if (!target) return false;
 
-  if (this.status === 'resolved' || this.status === 'closed') {
-    // Breached if it took longer than the target to resolve
+  const isFinished = this.status === 'resolved' || this.status === 'closed';
+
+  if (isFinished) {
     if (!this.resolvedAt) return false;
-    const resolutionMinutes = Math.floor((this.resolvedAt - this.createdAt) / 60000);
-    return resolutionMinutes > target;
+    const minutesToResolve = Math.floor((this.resolvedAt - this.createdAt) / 60_000);
+    return minutesToResolve > target;
   }
 
-  // For open/in_progress — check age against target
-  const age = Math.floor((new Date() - this.createdAt) / 60000);
-  return age > target;
+  // Still open — check how long it's been waiting
+  const minutesWaiting = Math.floor((new Date() - this.createdAt) / 60_000);
+  return minutesWaiting > target;
 });
 
-// Status transition rules
-const VALID_TRANSITIONS = {
-  open: ['in_progress'],
-  in_progress: ['open', 'resolved'],
-  resolved: ['in_progress', 'closed'],
-  closed: ['resolved'],
-};
 
+// --- Static helpers for status transitions ---
+
+// Returns true if moving from one status to another is a legal move
 ticketSchema.statics.isValidTransition = function (from, to) {
-  const allowed = VALID_TRANSITIONS[from] || [];
+  const allowed = ALLOWED_TRANSITIONS[from] ?? [];
   return allowed.includes(to);
 };
 
-ticketSchema.statics.getValidTransitions = function (from) {
-  return VALID_TRANSITIONS[from] || [];
+// Returns the list of statuses a ticket can legally move to from its current one
+ticketSchema.statics.getValidNextStatuses = function (currentStatus) {
+  return ALLOWED_TRANSITIONS[currentStatus] ?? [];
 };
 
-ticketSchema.statics.SLA_MINUTES = SLA_MINUTES;
+// Expose SLA targets so other parts of the app can reference them
+ticketSchema.statics.SLA_TARGETS = SLA_TARGETS;
+
 
 const Ticket = mongoose.model('Ticket', ticketSchema);
 module.exports = Ticket;
